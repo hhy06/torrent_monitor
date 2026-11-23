@@ -12,6 +12,8 @@ global:
 
 # search‑terms mode: auto(自动推送) / manual(GUI人工勾选)
 search-terms:
+  # save_path: 该搜索项命中的种子下载到 qBittorrent 所在机器上的目录；
+  #            留空 ("") 表示不指定，使用 qBittorrent 的默认下载目录。
   - name: "wsj"
     mode: auto
     url: "https://thepiratebay10.xyz/user/surferbroadband/"
@@ -19,6 +21,7 @@ search-terms:
       - "wall street journal"
     max_size_mb: 100
     max_age_days: 7
+    save_path: "/home/pi/Downloads/wsj/"
 
   - name: "newsnight"
     mode: auto
@@ -27,6 +30,7 @@ search-terms:
       - "newsnight"
     max_size_mb: null
     max_age_days: 7
+    save_path: ""
 
   - name: "nova"
     mode: manual
@@ -35,6 +39,7 @@ search-terms:
       - "nova"
     max_size_mb: null
     max_age_days: 20
+    save_path: ""
 
   - name: "panorama"
     mode: manual
@@ -43,6 +48,7 @@ search-terms:
       - "panorama"
     max_size_mb: null
     max_age_days: 20
+    save_path: ""
 
   - name: "nature"
     mode: manual
@@ -51,6 +57,7 @@ search-terms:
       - "nature"
     max_size_mb: null
     max_age_days: 20
+    save_path: ""
 
 database:
   path: "./torrents.db"

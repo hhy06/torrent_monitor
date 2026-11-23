@@ -10,6 +10,7 @@ protocol_version: 2.0
 3.GUI模式：逐个弹出manual组QDialog窗口，收集用户勾选种子info_hash集合（暂不推送）
 4.合并【auto全部命中】+【GUI手动勾选】作为待推送总列表，统一批量提交qBittorrent
 5.统一写数据库推送状态与日志
+注：search-terms 每项可配置 save_path（qBittorrent 所在机器上的下载目录），推送时按种子所属搜索项覆盖全局配置。
 CLI模式：mode=manual的搜索项打印警告，不做人工选择。
 
 依赖：
@@ -109,6 +110,7 @@ def load_config(path: Path) -> Dict[str, Any]:
         if not term.get("url"):
             raise ValueError(f"search-terms[{i}] 缺少 'url'")
         term.setdefault("mode", "auto")
+        term.setdefault("save_path", "")
     return cfg
 
 def term_filters(term: Dict[str, Any]) -> Dict[str, Any]:
@@ -608,7 +610,7 @@ if HAVE_GUI:
 # ---------------------------------------------------------------------------
 # 核心业务：抓取解析入库，区分auto/manual
 # ---------------------------------------------------------------------------
-def run_core(cfg: Dict[str, Any], base_dir: Path, html_override: Optional[str]) -> Tuple[Set[str], sqlite3.Connection, List[List[Dict[str,Any]]]]:
+def run_core(cfg: Dict[str, Any], base_dir: Path, html_override: Optional[str]) -> Tuple[Set[str], sqlite3.Connection, List[List[Dict[str,Any]]], Dict[str,str]]:
     now = datetime.now()
     html_cache: Dict[str, str] = {}
     db_path = resolve_path(str(cfg["database"].get("path", "./torrents.db")), base_dir)
@@ -616,6 +618,7 @@ def run_core(cfg: Dict[str, Any], base_dir: Path, html_override: Optional[str]) 
 
     auto_hash_set: Set[str] = set()
     manual_item_groups: List[List[Dict[str,Any]]] = []
+    hash_save_path: Dict[str, str] = {}   # info_hash -> 该搜索项指定的下载目录（qBittorrent 机器上的路径）
 
     total_terms = len(cfg["search-terms"])
     for idx, term in enumerate(cfg["search-terms"], start=1):
@@ -648,7 +651,9 @@ def run_core(cfg: Dict[str, Any], base_dir: Path, html_override: Optional[str]) 
                 LOG.debug(f"跳过《{it.get('title')}》: {reason}")
         LOG.info(f"解析{len(items)}条，命中 {len(hit_list)} 条")
 
+        term_save_path = str(term.get("save_path") or "")
         for hit in hit_list:
+            hash_save_path[hit["info_hash"]] = term_save_path
             upsert_torrent(conn, hit)
         conn.commit()
 
@@ -659,9 +664,9 @@ def run_core(cfg: Dict[str, Any], base_dir: Path, html_override: Optional[str]) 
             manual_item_groups.append(hit_list)
 
     LOG.info(f"auto模式命中待推送：{len(auto_hash_set)} 个hash；manual组数量：{len(manual_item_groups)}")
-    return auto_hash_set, conn, manual_item_groups
+    return auto_hash_set, conn, manual_item_groups, hash_save_path
 
-def push_all_collected(conn: sqlite3.Connection, hash_set: Set[str], qbit_cfg: Dict[str, Any]):
+def push_all_collected(conn: sqlite3.Connection, hash_set: Set[str], qbit_cfg: Dict[str, Any], hash_save_path: Dict[str, str]):
     if not hash_set:
         LOG.info("没有收集到待推送种子，跳过qBittorrent推送")
         return
@@ -690,7 +695,12 @@ def push_all_collected(conn: sqlite3.Connection, hash_set: Set[str], qbit_cfg: D
             LOG.warning(f"数据库找不到hash {info_hash}，跳过")
             continue
         try:
-            ok, detail = client.add_magnet(row["magnet"], qbit_cfg)
+            # 按种子所属搜索项覆盖下载目录：该项指定了 save_path 则用它，否则沿用 qbittorrent 全局配置
+            this_cfg = dict(qbit_cfg)
+            term_save_path = hash_save_path.get(info_hash, "")
+            if term_save_path:
+                this_cfg["save_path"] = term_save_path
+            ok, detail = client.add_magnet(row["magnet"], this_cfg)
         except Exception as exc:
             ok, detail = False, str(exc)
         record_push(conn, row["info_hash"], row["title"], ok, detail)
@@ -727,7 +737,7 @@ def main():
         local_html = hp.read_text(encoding="utf-8")
         LOG.info(f"调试模式，读取本地html：{hp}")
 
-    auto_hash_set, conn, manual_groups = run_core(cfg, base_dir, local_html)
+    auto_hash_set, conn, manual_groups, hash_save_path = run_core(cfg, base_dir, local_html)
 
     manual_selected: Set[str] = set()
     if args.gui:
@@ -752,7 +762,7 @@ def main():
     LOG.info(f"合并待推送集合：auto={len(auto_hash_set)}, manual-user-pick={len(manual_selected)} → 合计 {len(total_to_push)}")
 
     if not args.dry_run:
-        push_all_collected(conn, total_to_push, cfg["qbittorrent"])
+        push_all_collected(conn, total_to_push, cfg["qbittorrent"], hash_save_path)
     else:
         LOG.info("[dry-run] 不执行qBittorrent推送，仅入库")
 
