@@ -37,9 +37,10 @@ from typing import Any, Dict, List, Optional, Tuple, Set
 
 try:
     from PyQt6.QtWidgets import (QApplication, QDialog, QTableWidget, QTableWidgetItem,
-                                 QPushButton, QVBoxLayout, QCheckBox, QHeaderView,
-                                 QMessageBox)
+                                 QPushButton, QVBoxLayout, QHBoxLayout, QCheckBox,
+                                 QHeaderView, QMessageBox)
     from PyQt6.QtCore import Qt
+    from PyQt6.QtGui import QColor
     HAVE_GUI = True
 except ImportError:
     HAVE_GUI = False
@@ -422,6 +423,24 @@ def upsert_torrent(conn: sqlite3.Connection, item: Dict[str, Any]) -> None:
 def get_torrent_by_hash(conn: sqlite3.Connection, info_hash: str) -> Optional[sqlite3.Row]:
     return conn.execute("SELECT info_hash,title,magnet FROM torrents WHERE info_hash = ?", (info_hash,)).fetchone()
 
+def has_push_record(conn: sqlite3.Connection, info_hash: str) -> bool:
+    """是否已有提交记录：torrents.push_status 非 pending，或 push_log 中存在记录。"""
+    row = conn.execute(
+        "SELECT push_status FROM torrents WHERE info_hash = ?", (info_hash,)
+    ).fetchone()
+    if row is not None and str(row["push_status"] or "").strip().lower() not in ("", "pending"):
+        return True
+    return conn.execute(
+        "SELECT 1 FROM push_log WHERE info_hash = ? LIMIT 1", (info_hash,)
+    ).fetchone() is not None
+
+def get_torrent_flags(conn: sqlite3.Connection, info_hash: str) -> Tuple[bool, bool]:
+    """返回 (is_new, has_pushed)：本次入库前是否新种子、是否已有提交记录。"""
+    exists = conn.execute(
+        "SELECT 1 FROM torrents WHERE info_hash = ?", (info_hash,)
+    ).fetchone() is not None
+    return (not exists), has_push_record(conn, info_hash)
+
 def record_push(
     conn: sqlite3.Connection, info_hash: str, title: str, ok: bool, detail: str
 ) -> None:
@@ -438,6 +457,15 @@ def record_push(
         "INSERT INTO push_log(info_hash,title,attempted_at,success,detail) VALUES(?,?,?,?,?)",
         (info_hash, title, ts, 1 if ok else 0, detail[:2000]),
     )
+
+def verify_push_records(conn: sqlite3.Connection, info_hashes: List[str], context: str) -> None:
+    """校验已提交给 qBittorrent 的种子是否都在数据库留下推送记录。"""
+    hashes = list(info_hashes)
+    missing = [h for h in hashes if not has_push_record(conn, h)]
+    if missing:
+        LOG.error(f"[{context}] 推送记录落库校验失败：{len(missing)}/{len(hashes)} 条缺少记录，hash={missing}")
+    else:
+        LOG.info(f"[{context}] 推送记录落库校验通过：{len(hashes)}/{len(hashes)} 条已写入数据库")
 
 # ---------------------------------------------------------------------------
 # qBittorrent Web UI API 客户端
@@ -537,6 +565,9 @@ class QBitClient:
 # ---------------------------------------------------------------------------
 if HAVE_GUI:
     class ManualSelectWindow(QDialog):
+        # 列索引：选择 | NEW | √ | 标题 | 大小 | 做种 | 下载 | 发布时间 | 上传者
+        COL_CHECK, COL_NEW, COL_PUSHED, COL_TITLE, COL_SIZE, COL_SEED, COL_LEECH, COL_DATE, COL_UPLOADER = range(9)
+
         def __init__(self, hit_items, parent=None):
             super().__init__(parent)
             self.hit_items = hit_items
@@ -545,63 +576,99 @@ if HAVE_GUI:
             self.resize(1200, 600)
 
             layout = QVBoxLayout(self)
+
+            # 顶部：全选 / 全不选
+            top_layout = QHBoxLayout()
+            self.btn_sel_all = QPushButton("全选")
+            self.btn_unsel_all = QPushButton("全不选")
+            self.btn_sel_all.clicked.connect(self._slot_sel_all)
+            self.btn_unsel_all.clicked.connect(self._slot_unsel_all)
+            top_layout.addWidget(self.btn_sel_all)
+            top_layout.addWidget(self.btn_unsel_all)
+            top_layout.addStretch(1)
+            layout.addLayout(top_layout)
+
+            # 表格：info_hash 已移除，保留在 hit_items 中供内部提交使用
             self.table = QTableWidget()
-            cols = ["选择", "标题", "大小", "做种", "下载", "发布时间", "上传者", "info_hash"]
+            cols = ["选择", "新", "推", "标题", "大小", "做种", "下载", "发布时间", "上传者"]
             self.table.setColumnCount(len(cols))
             self.table.setHorizontalHeaderLabels(cols)
             self.table.setRowCount(len(self.hit_items))
+            self.table.horizontalHeaderItem(self.COL_NEW).setToolTip("NEW：数据库中原本不存在，本次新发现")
+            self.table.horizontalHeaderItem(self.COL_PUSHED).setToolTip("√：数据库中已有提交记录")
 
             for row_idx, item in enumerate(self.hit_items):
                 cb = QCheckBox()
                 cb.setChecked(False)
-                self.table.setCellWidget(row_idx, 0, cb)
+                self.table.setCellWidget(row_idx, self.COL_CHECK, cb)
 
-                self.table.setItem(row_idx,1, QTableWidgetItem(item.get("title","")))
-                self.table.setItem(row_idx,2, QTableWidgetItem(item.get("size_text","")))
-                self.table.setItem(row_idx,3, QTableWidgetItem(str(item.get("seeders","-"))))
-                self.table.setItem(row_idx,4, QTableWidgetItem(str(item.get("leechers","-"))))
-                self.table.setItem(row_idx,5, QTableWidgetItem(item.get("published_at","")))
-                self.table.setItem(row_idx,6, QTableWidgetItem(item.get("uploader","")))
+                is_new = bool(item.get("is_new"))
+                new_item = QTableWidgetItem("NEW" if is_new else "")
+                new_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                new_font = new_item.font()
+                new_font.setPointSize(8)
+                new_font.setBold(True)
+                new_item.setFont(new_font)
+                if is_new:
+                    new_item.setForeground(QColor("#B26A00"))
+                    new_item.setToolTip("新种子：数据库中原本不存在")
+                self.table.setItem(row_idx, self.COL_NEW, new_item)
 
-                hi = QTableWidgetItem(item.get("info_hash",""))
-                hi.setToolTip(item.get("magnet",""))
-                self.table.setItem(row_idx,7, hi)
+                pushed = bool(item.get("has_push_record"))
+                pushed_item = QTableWidgetItem("√" if pushed else "")
+                pushed_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                push_font = pushed_item.font()
+                push_font.setPointSize(12)
+                push_font.setBold(True)
+                pushed_item.setFont(push_font)
+                if pushed:
+                    pushed_item.setForeground(QColor("#1B7F3A"))
+                    pushed_item.setToolTip("已提交过：数据库中有提交记录")
+                self.table.setItem(row_idx, self.COL_PUSHED, pushed_item)
 
-            self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
-            self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-            for c in range(2,8):
-                self.table.horizontalHeader().setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+                title_item = QTableWidgetItem(item.get("title", ""))
+                title_item.setToolTip(item.get("magnet", ""))
+                self.table.setItem(row_idx, self.COL_TITLE, title_item)
+                self.table.setItem(row_idx, self.COL_SIZE, QTableWidgetItem(item.get("size_text", "")))
+                self.table.setItem(row_idx, self.COL_SEED, QTableWidgetItem(str(item.get("seeders", "-"))))
+                self.table.setItem(row_idx, self.COL_LEECH, QTableWidgetItem(str(item.get("leechers", "-"))))
+                self.table.setItem(row_idx, self.COL_DATE, QTableWidgetItem(item.get("published_at", "")))
+                self.table.setItem(row_idx, self.COL_UPLOADER, QTableWidgetItem(item.get("uploader", "")))
+
+            hh = self.table.horizontalHeader()
+            for c in (self.COL_CHECK, self.COL_NEW, self.COL_PUSHED):
+                hh.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
+            hh.setSectionResizeMode(self.COL_TITLE, QHeaderView.ResizeMode.Stretch)
+            for c in (self.COL_SIZE, self.COL_SEED, self.COL_LEECH, self.COL_DATE, self.COL_UPLOADER):
+                hh.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
             layout.addWidget(self.table)
 
-            btn_layout = QVBoxLayout()
-            self.btn_sel_all = QPushButton("全选")
-            self.btn_unsel_all = QPushButton("取消全选")
-            self.btn_confirm = QPushButton("确认勾选（返回主程序统一推送）")
-            self.btn_skip = QPushButton("本组全部不选，跳过")
-
-            self.btn_sel_all.clicked.connect(self._slot_sel_all)
-            self.btn_unsel_all.clicked.connect(self._slot_unsel_all)
+            # 底部：全跳过 / 提交选中，左右排布且加大加高
+            bottom_layout = QHBoxLayout()
+            self.btn_skip = QPushButton("×跳过")
+            self.btn_confirm = QPushButton("提交选中")
+            for btn in (self.btn_skip, self.btn_confirm):
+                btn.setMinimumHeight(56)
+            self.btn_skip.setStyleSheet("font-size: 16px; font-weight: bold; color: #C62828;")
+            self.btn_confirm.setStyleSheet("font-size: 16px; font-weight: bold; color: #1B7F3A;")
             self.btn_confirm.clicked.connect(self._slot_confirm)
             self.btn_skip.clicked.connect(self.reject)
-
-            btn_layout.addWidget(self.btn_sel_all)
-            btn_layout.addWidget(self.btn_unsel_all)
-            btn_layout.addWidget(self.btn_confirm)
-            btn_layout.addWidget(self.btn_skip)
-            layout.addLayout(btn_layout)
+            bottom_layout.addWidget(self.btn_skip)
+            bottom_layout.addWidget(self.btn_confirm)
+            layout.addLayout(bottom_layout)
 
         def _slot_sel_all(self):
             for r in range(self.table.rowCount()):
-                self.table.cellWidget(r,0).setChecked(True)
+                self.table.cellWidget(r, self.COL_CHECK).setChecked(True)
 
         def _slot_unsel_all(self):
             for r in range(self.table.rowCount()):
-                self.table.cellWidget(r,0).setChecked(False)
+                self.table.cellWidget(r, self.COL_CHECK).setChecked(False)
 
         def _slot_confirm(self):
             picked = set()
             for r in range(self.table.rowCount()):
-                cb = self.table.cellWidget(r,0)
+                cb = self.table.cellWidget(r, self.COL_CHECK)
                 if cb.isChecked():
                     picked.add(self.hit_items[r]["info_hash"])
             self.user_selected_hashes = picked
@@ -653,6 +720,8 @@ def run_core(cfg: Dict[str, Any], base_dir: Path, html_override: Optional[str]) 
 
         term_save_path = str(term.get("save_path") or "")
         for hit in hit_list:
+            # 必须在 upsert 之前快照：入库后所有命中项都会变成"已存在"，NEW 将永远显示不出来
+            hit["is_new"], hit["has_push_record"] = get_torrent_flags(conn, hit["info_hash"])
             hash_save_path[hit["info_hash"]] = term_save_path
             upsert_torrent(conn, hit)
         conn.commit()
@@ -679,16 +748,20 @@ def push_all_collected(conn: sqlite3.Connection, hash_set: Set[str], qbit_cfg: D
         client.login()
     except Exception as e:
         LOG.error(f"qBittorrent登录失败：{e}")
+        recorded: List[str] = []
         if qbit_cfg.get("record_failures", True):
             for h in hash_set:
                 row = get_torrent_by_hash(conn, h)
                 if row:
                     record_push(conn, row["info_hash"], row["title"], False, f"登录失败:{e}")
+                    recorded.append(h)
         conn.commit()
+        verify_push_records(conn, recorded, "登录失败")
         return
 
     success = 0
     fail = 0
+    attempted: List[str] = []
     for info_hash in hash_set:
         row = get_torrent_by_hash(conn, info_hash)
         if row is None:
@@ -704,6 +777,7 @@ def push_all_collected(conn: sqlite3.Connection, hash_set: Set[str], qbit_cfg: D
         except Exception as exc:
             ok, detail = False, str(exc)
         record_push(conn, row["info_hash"], row["title"], ok, detail)
+        attempted.append(info_hash)
         if ok:
             success +=1
         else:
@@ -711,6 +785,7 @@ def push_all_collected(conn: sqlite3.Connection, hash_set: Set[str], qbit_cfg: D
         LOG.info(f"【推送】《{row['title']}》 {'成功' if ok else '失败'}：{detail}")
     conn.commit()
     LOG.info(f"批量推送完成：成功={success}，失败={fail}")
+    verify_push_records(conn, attempted, "批量推送")
 
 # ---------------------------------------------------------------------------
 # CLI / GUI入口
