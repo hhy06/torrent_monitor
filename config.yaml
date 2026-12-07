@@ -20,7 +20,7 @@ search-terms:
     title_contains:
       - "wall street journal"
     max_size_mb: 100
-    max_age_days: 7
+    max_age_days: 14
     save_path: "/home/pi/Downloads/wsj/"
 
   - name: "newsnight"
@@ -29,8 +29,8 @@ search-terms:
     title_contains:
       - "newsnight"
     max_size_mb: null
-    max_age_days: 7
-    save_path: ""
+    max_age_days: 14
+    save_path: "/home/pi/Downloads/newsnight/"
 
   - name: "nova"
     mode: manual
@@ -38,8 +38,8 @@ search-terms:
     title_contains:
       - "nova"
     max_size_mb: null
-    max_age_days: 20
-    save_path: ""
+    max_age_days: 30
+    save_path: "/home/pi/Downloads/docu"
 
   - name: "panorama"
     mode: manual
@@ -47,8 +47,8 @@ search-terms:
     title_contains:
       - "panorama"
     max_size_mb: null
-    max_age_days: 20
-    save_path: ""
+    max_age_days: 30
+    save_path: "/home/pi/Downloads/docu"
 
   - name: "nature"
     mode: manual
@@ -56,9 +56,47 @@ search-terms:
     title_contains:
       - "nature"
     max_size_mb: null
-    max_age_days: 20
-    save_path: ""
+    max_age_days: 30
+    save_path: "/home/pi/Downloads/docu"
 
+  - name: "modern marvels"
+    mode: manual
+    url: "https://thepiratebay10.xyz/search/modern/1/3/200"
+    title_contains:
+      - "marvel"
+    max_size_mb: null
+    max_age_days: 30
+    save_path: "/home/pi/Downloads/docu"
+
+  - name: "60 minutes"
+    mode: manual
+    url: "https://thepiratebay10.xyz/search/60 minutes/1/3/200"
+    title_contains:
+      - "minutes"
+    max_size_mb: null
+    max_age_days: 30
+    save_path: "/home/pi/Downloads/docu"
+    
+  - name: "mvgroup"
+    mode: manual
+    url: "https://thepiratebay10.xyz/user/MVGroup/"
+    title_contains:
+      - ""
+    max_size_mb: null
+    max_age_days: 30
+    save_path: "/home/pi/Downloads/docu"
+    
+  - name: "bigj"
+    mode: manual
+    url: "https://thepiratebay10.xyz/user/BigJ.0554/"
+    title_contains:
+      - ""
+    max_size_mb: null
+    max_age_days: 30
+    save_path: "/home/pi/Downloads/docu"
+    
+    
+    
 database:
   path: "./torrents.db"
 
