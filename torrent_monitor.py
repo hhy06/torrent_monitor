@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-torrent_monitor V2.0
+torrent_monitor V2.1
 protocol_version: 2.0
 单文件：支持 CLI / PyQt6‑GUI
 流程：
+0.先连 qBittorrent 拉取实例内全部种子 info_hash 快照（"已下载/已存在"的权威依据），
+  与 PirateBay 抓取到的种子列表逐条比对，写入数据库 in_qbit/qbit_progress 标记
 1.加载配置校验protocol_version=2.0
 2.抓取全部search‑terms，auto/manual全部过滤入库，status=pending
 3.GUI模式：逐个弹出manual组QDialog窗口，收集用户勾选种子info_hash集合（暂不推送）
 4.合并【auto全部命中】+【GUI手动勾选】作为待推送总列表，统一批量提交qBittorrent
+  （skip_if_downloaded=true 时，auto 命中的种子若实例内已下载完成则跳过，不重复提交）
 5.统一写数据库推送状态与日志
 注：search-terms 每项可配置 save_path（qBittorrent 所在机器上的下载目录），推送时按种子所属搜索项覆盖全局配置。
 CLI模式：mode=manual的搜索项打印警告，不做人工选择。
@@ -38,7 +41,7 @@ from typing import Any, Dict, List, Optional, Tuple, Set
 try:
     from PyQt6.QtWidgets import (QApplication, QDialog, QTableWidget, QTableWidgetItem,
                                  QPushButton, QVBoxLayout, QHBoxLayout, QCheckBox,
-                                 QHeaderView, QMessageBox)
+                                 QHeaderView, QMessageBox, QLabel)
     from PyQt6.QtCore import Qt
     from PyQt6.QtGui import QColor
     HAVE_GUI = True
@@ -49,8 +52,10 @@ import requests
 import yaml
 from bs4 import BeautifulSoup
 
-SCRIPT_VERSION = "2.0"
+SCRIPT_VERSION = "2.1"
 REQUIRED_PROTOCOL_VERSION = "2.0"
+# qBittorrent 侧 progress 达到该值即视为已下载完成（避免浮点误差把 1.0 判成未完成）
+QBIT_DONE_PROGRESS = 0.999
 
 LOG = logging.getLogger("torrent_monitor")
 DEFAULT_USER_AGENT = (
@@ -102,6 +107,8 @@ def load_config(path: Path) -> Dict[str, Any]:
 
     for section in ("global", "database", "qbittorrent", "logging"):
         cfg.setdefault(section, {})
+    cfg["qbittorrent"].setdefault("check_downloaded", True)
+    cfg["qbittorrent"].setdefault("skip_if_downloaded", True)
     terms = cfg.get("search-terms")
     if not isinstance(terms, list) or not terms:
         raise ValueError("配置缺少非空列表 'search-terms'")
@@ -363,7 +370,10 @@ def init_db(db_path: Path) -> sqlite3.Connection:
             push_status   TEXT NOT NULL DEFAULT 'pending',
             push_attempts INTEGER NOT NULL DEFAULT 0,
             last_push_at  TEXT,
-            push_error    TEXT
+            push_error    TEXT,
+            in_qbit       INTEGER NOT NULL DEFAULT 0,
+            qbit_progress REAL,
+            qbit_checked_at TEXT
         );
         CREATE INDEX IF NOT EXISTS idx_torrents_push_status ON torrents(push_status);
         CREATE TABLE IF NOT EXISTS push_log (
@@ -377,7 +387,27 @@ def init_db(db_path: Path) -> sqlite3.Connection:
         """
     )
     conn.commit()
+    migrate_db(conn)
     return conn
+
+def migrate_db(conn: sqlite3.Connection) -> None:
+    """旧库补齐 V2.1 新增列（qBittorrent 已下载标记）。"""
+    existing = {row["name"] for row in conn.execute("PRAGMA table_info(torrents)")}
+    additions = {
+        "in_qbit": "INTEGER NOT NULL DEFAULT 0",
+        "qbit_progress": "REAL",
+        "qbit_checked_at": "TEXT",
+    }
+    added = []
+    for col, decl in additions.items():
+        if col not in existing:
+            conn.execute(f"ALTER TABLE torrents ADD COLUMN {col} {decl}")
+            added.append(col)
+    # 索引必须等列存在之后才能建，所以统一放在这里
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_torrents_in_qbit ON torrents(in_qbit)")
+    conn.commit()
+    if added:
+        LOG.info("数据库升级：torrents 表新增列 %s", ", ".join(added))
 
 def upsert_torrent(conn: sqlite3.Connection, item: Dict[str, Any]) -> None:
     ts = now_iso()
@@ -467,6 +497,36 @@ def verify_push_records(conn: sqlite3.Connection, info_hashes: List[str], contex
     else:
         LOG.info(f"[{context}] 推送记录落库校验通过：{len(hashes)}/{len(hashes)} 条已写入数据库")
 
+def sync_qbit_snapshot(conn: sqlite3.Connection, qb_map: Dict[str, Dict[str, Any]]) -> Dict[str, int]:
+    """把 qBittorrent 实例的种子清单写进数据库的"已下载"标记。
+
+    qb_map 必须是一次完整拉取的快照（{info_hash: {progress, ...}}）：
+    库里存在、但快照里没有的记录会被重置为 in_qbit=0，保证标记始终与实例真实状态一致。
+    返回统计：qbit_total / db_total / matched（库内被标记为已存在） / done（其中已下载完成）。
+    """
+    ts = now_iso()
+    db_total = int(conn.execute("SELECT COUNT(*) FROM torrents").fetchone()[0])
+    conn.execute("UPDATE torrents SET in_qbit=0, qbit_progress=NULL, qbit_checked_at=?", (ts,))
+    matched = 0
+    done = 0
+    for info_hash, info in (qb_map or {}).items():
+        progress = float(info.get("progress") or 0.0)
+        cur = conn.execute(
+            "UPDATE torrents SET in_qbit=1, qbit_progress=?, qbit_checked_at=? WHERE info_hash=?",
+            (progress, ts, info_hash),
+        )
+        if cur.rowcount:
+            matched += cur.rowcount
+            if progress >= QBIT_DONE_PROGRESS:
+                done += 1
+    conn.commit()
+    stats = {"qbit_total": len(qb_map or {}), "db_total": db_total, "matched": matched, "done": done}
+    LOG.info(
+        "qBittorrent 状态同步：实例内 %d 个种子，库内 %d 条记录中命中 %d 条（其中已完成 %d 条）",
+        stats["qbit_total"], stats["db_total"], stats["matched"], stats["done"],
+    )
+    return stats
+
 # ---------------------------------------------------------------------------
 # qBittorrent Web UI API 客户端
 # ---------------------------------------------------------------------------
@@ -528,6 +588,63 @@ class QBitClient:
             self.base + "/torrents/add", data=data, timeout=self.timeout
         )
 
+    def _get_json(self, path: str) -> Any:
+        """带 401 重登录重试的 GET，返回解析后的 json。"""
+        for _ in range(2):
+            self._ensure_login()
+            try:
+                resp = self.session.get(self.base + path, timeout=self.timeout)
+            except requests.RequestException as exc:
+                raise RuntimeError(f"请求 qBittorrent 失败：{exc}") from exc
+            if resp.status_code in (401, 403) and not self.auth_bypass:
+                self.sid = None
+                self._logged_in = False
+                self.session.cookies.clear()
+                self.session.headers.pop("X-CSRF-Token", None)
+                continue
+            if resp.status_code != 200:
+                raise RuntimeError(f"HTTP {resp.status_code}：{resp.text[:300]}")
+            try:
+                return resp.json()
+            except ValueError as exc:
+                raise RuntimeError(f"/{path} 返回非 JSON：{resp.text[:300]!r}") from exc
+        raise RuntimeError("会话认证失效，重新登录后仍失败")
+
+    def list_torrents(self) -> Dict[str, Dict[str, Any]]:
+        """拉取实例内全部种子：{info_hash: {progress,state,name,category,size,save_path}}。
+
+        info_hash 统一小写，用于和 PirateBay 侧 magnet 的 btih 比对；
+        progress 为 0~1 的浮点，>= QBIT_DONE_PROGRESS 视为已下载完成。
+        """
+        data = self._get_json("/torrents/info")
+        if not isinstance(data, list):
+            raise RuntimeError(f"/torrents/info 返回格式异常：{type(data).__name__}")
+        out: Dict[str, Dict[str, Any]] = {}
+        for t in data:
+            if not isinstance(t, dict):
+                continue
+            info_hash = str(t.get("hash") or "").strip().lower()
+            if not info_hash:
+                continue
+            try:
+                progress = float(t.get("progress") or 0.0)
+            except (TypeError, ValueError):
+                progress = 0.0
+            out[info_hash] = {
+                "progress": progress,
+                "state": str(t.get("state") or ""),
+                "name": str(t.get("name") or ""),
+                "category": str(t.get("category") or ""),
+                "size": t.get("size"),
+                "save_path": str(t.get("save_path") or ""),
+            }
+        return out
+
+    def fetch_snapshot(self) -> Dict[str, Dict[str, Any]]:
+        """登录 + 拉取全量种子清单；失败直接抛异常由调用方决定是否降级。"""
+        self.login()
+        return self.list_torrents()
+
     def add_magnet(self, magnet: str, qcfg: Dict[str, Any]) -> Tuple[bool, str]:
         data: Dict[str, str] = {"urls": magnet}
         if qcfg.get("category"):
@@ -565,19 +682,20 @@ class QBitClient:
 # ---------------------------------------------------------------------------
 if HAVE_GUI:
     class ManualSelectWindow(QDialog):
-        # 列索引：选择 | NEW | √ | 标题 | 大小 | 做种 | 下载 | 发布时间 | 上传者
-        COL_CHECK, COL_NEW, COL_PUSHED, COL_TITLE, COL_SIZE, COL_SEED, COL_LEECH, COL_DATE, COL_UPLOADER = range(9)
+        # 列索引：选择 | NEW | 推 | 已下 | 标题 | 大小 | 做种 | 下载 | 发布时间 | 上传者
+        (COL_CHECK, COL_NEW, COL_PUSHED, COL_DOWN, COL_TITLE,
+         COL_SIZE, COL_SEED, COL_LEECH, COL_DATE, COL_UPLOADER) = range(10)
 
         def __init__(self, hit_items, parent=None):
             super().__init__(parent)
             self.hit_items = hit_items
             self.user_selected_hashes: Set[str] = set()
-            self.setWindowTitle("种子手动筛选 V2.0")
-            self.resize(1200, 600)
+            self.setWindowTitle("种子手动筛选 V2.1")
+            self.resize(1260, 620)
 
             layout = QVBoxLayout(self)
 
-            # 顶部：全选 / 全不选
+            # 顶部：全选 / 全不选 / 过滤 / 统计
             top_layout = QHBoxLayout()
             self.btn_sel_all = QPushButton("全选")
             self.btn_unsel_all = QPushButton("全不选")
@@ -585,17 +703,32 @@ if HAVE_GUI:
             self.btn_unsel_all.clicked.connect(self._slot_unsel_all)
             top_layout.addWidget(self.btn_sel_all)
             top_layout.addWidget(self.btn_unsel_all)
+
+            self.chk_hide_down = QCheckBox("隐藏已在实例")
+            self.chk_hide_down.setToolTip("隐藏 qBittorrent 实例中已存在（已下载/下载中）的种子")
+            self.chk_hide_pushed = QCheckBox("隐藏已推送")
+            self.chk_hide_pushed.setToolTip("隐藏数据库中有提交记录的种子")
+            self.chk_hide_down.toggled.connect(self._apply_filters)
+            self.chk_hide_pushed.toggled.connect(self._apply_filters)
+            top_layout.addWidget(self.chk_hide_down)
+            top_layout.addWidget(self.chk_hide_pushed)
+
             top_layout.addStretch(1)
+            self.lbl_stats = QLabel()
+            top_layout.addWidget(self.lbl_stats)
             layout.addLayout(top_layout)
 
             # 表格：info_hash 已移除，保留在 hit_items 中供内部提交使用
             self.table = QTableWidget()
-            cols = ["选择", "新", "推", "标题", "大小", "做种", "下载", "发布时间", "上传者"]
+            cols = ["选择", "新", "推", "已下", "标题", "大小", "做种", "下载", "发布时间", "上传者"]
             self.table.setColumnCount(len(cols))
             self.table.setHorizontalHeaderLabels(cols)
             self.table.setRowCount(len(self.hit_items))
             self.table.horizontalHeaderItem(self.COL_NEW).setToolTip("NEW：数据库中原本不存在，本次新发现")
-            self.table.horizontalHeaderItem(self.COL_PUSHED).setToolTip("√：数据库中已有提交记录")
+            self.table.horizontalHeaderItem(self.COL_PUSHED).setToolTip("√：数据库中有提交记录（本工具推送过）")
+            self.table.horizontalHeaderItem(self.COL_DOWN).setToolTip(
+                "✔：qBittorrent 实例中已存在且下载完成；↓：实例中存在但未下完（含本工具之外手动添加的种子）"
+            )
 
             for row_idx, item in enumerate(self.hit_items):
                 cb = QCheckBox()
@@ -626,6 +759,25 @@ if HAVE_GUI:
                     pushed_item.setToolTip("已提交过：数据库中有提交记录")
                 self.table.setItem(row_idx, self.COL_PUSHED, pushed_item)
 
+                # 已下载标记：来自 qBittorrent 实例实时快照，比数据库推送记录更完整
+                down_item = QTableWidgetItem()
+                down_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                down_font = down_item.font()
+                down_font.setPointSize(12)
+                down_font.setBold(True)
+                down_item.setFont(down_font)
+                if item.get("in_qbit"):
+                    progress = float(item.get("qbit_progress") or 0.0)
+                    if progress >= QBIT_DONE_PROGRESS:
+                        down_item.setText("✔")
+                        down_item.setForeground(QColor("#1B7F3A"))
+                        down_item.setToolTip("实例中已存在且下载完成")
+                    else:
+                        down_item.setText("↓")
+                        down_item.setForeground(QColor("#0B6E99"))
+                        down_item.setToolTip(f"实例中存在但未下完，进度 {progress:.1%}")
+                self.table.setItem(row_idx, self.COL_DOWN, down_item)
+
                 title_item = QTableWidgetItem(item.get("title", ""))
                 title_item.setToolTip(item.get("magnet", ""))
                 self.table.setItem(row_idx, self.COL_TITLE, title_item)
@@ -636,12 +788,14 @@ if HAVE_GUI:
                 self.table.setItem(row_idx, self.COL_UPLOADER, QTableWidgetItem(item.get("uploader", "")))
 
             hh = self.table.horizontalHeader()
-            for c in (self.COL_CHECK, self.COL_NEW, self.COL_PUSHED):
+            for c in (self.COL_CHECK, self.COL_NEW, self.COL_PUSHED, self.COL_DOWN):
                 hh.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
             hh.setSectionResizeMode(self.COL_TITLE, QHeaderView.ResizeMode.Stretch)
             for c in (self.COL_SIZE, self.COL_SEED, self.COL_LEECH, self.COL_DATE, self.COL_UPLOADER):
                 hh.setSectionResizeMode(c, QHeaderView.ResizeMode.ResizeToContents)
             layout.addWidget(self.table)
+
+            self._update_stats()
 
             # 底部：全跳过 / 提交选中，左右排布且加大加高
             bottom_layout = QHBoxLayout()
@@ -657,8 +811,27 @@ if HAVE_GUI:
             bottom_layout.addWidget(self.btn_confirm)
             layout.addLayout(bottom_layout)
 
+        def _update_stats(self):
+            total = len(self.hit_items)
+            down = sum(1 for it in self.hit_items if it.get("in_qbit"))
+            done = sum(1 for it in self.hit_items if it.get("in_qbit") and float(it.get("qbit_progress") or 0) >= QBIT_DONE_PROGRESS)
+            pushed = sum(1 for it in self.hit_items if it.get("has_push_record"))
+            self.lbl_stats.setText(
+                f"共 {total} 条 ｜ 已推送 {pushed} ｜ 实例已下载 {done} ｜ 实例存在未完成 {down - done}"
+            )
+
+        def _apply_filters(self):
+            hide_down = self.chk_hide_down.isChecked()
+            hide_pushed = self.chk_hide_pushed.isChecked()
+            for r, item in enumerate(self.hit_items):
+                hide = (hide_down and bool(item.get("in_qbit"))) or (hide_pushed and bool(item.get("has_push_record")))
+                self.table.setRowHidden(r, hide)
+
         def _slot_sel_all(self):
+            # 只勾选当前可见行，避免把被过滤掉的已下载种子又选中提交
             for r in range(self.table.rowCount()):
+                if self.table.isRowHidden(r):
+                    continue
                 self.table.cellWidget(r, self.COL_CHECK).setChecked(True)
 
         def _slot_unsel_all(self):
@@ -677,11 +850,21 @@ if HAVE_GUI:
 # ---------------------------------------------------------------------------
 # 核心业务：抓取解析入库，区分auto/manual
 # ---------------------------------------------------------------------------
-def run_core(cfg: Dict[str, Any], base_dir: Path, html_override: Optional[str]) -> Tuple[Set[str], sqlite3.Connection, List[List[Dict[str,Any]]], Dict[str,str]]:
+def run_core(
+    cfg: Dict[str, Any],
+    base_dir: Path,
+    html_override: Optional[str],
+    qb_map: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Tuple[Set[str], sqlite3.Connection, List[List[Dict[str,Any]]], Dict[str,str]]:
     now = datetime.now()
     html_cache: Dict[str, str] = {}
     db_path = resolve_path(str(cfg["database"].get("path", "./torrents.db")), base_dir)
     conn = init_db(db_path)
+
+    # 每次运行都用 qBittorrent 的实时快照刷新库里的"已下载"标记（历史推送记录可能丢失/被清库）
+    if qb_map is not None:
+        sync_qbit_snapshot(conn, qb_map)
+    qb_map = qb_map or {}
 
     auto_hash_set: Set[str] = set()
     manual_item_groups: List[List[Dict[str,Any]]] = []
@@ -716,14 +899,37 @@ def run_core(cfg: Dict[str, Any], base_dir: Path, html_override: Optional[str]) 
                 hit_list.append(it)
             else:
                 LOG.debug(f"跳过《{it.get('title')}》: {reason}")
-        LOG.info(f"解析{len(items)}条，命中 {len(hit_list)} 条")
+
+        in_qbit_cnt = sum(1 for it in hit_list if it["info_hash"] in qb_map)
+        done_cnt = sum(
+            1 for it in hit_list
+            if it["info_hash"] in qb_map
+            and float(qb_map[it["info_hash"]].get("progress") or 0.0) >= QBIT_DONE_PROGRESS
+        )
+        LOG.info(
+            f"解析{len(items)}条，命中 {len(hit_list)} 条（其中实例已下载 {done_cnt} 条，实例存在未完成 {in_qbit_cnt - done_cnt} 条）"
+        )
 
         term_save_path = str(term.get("save_path") or "")
         for hit in hit_list:
             # 必须在 upsert 之前快照：入库后所有命中项都会变成"已存在"，NEW 将永远显示不出来
             hit["is_new"], hit["has_push_record"] = get_torrent_flags(conn, hit["info_hash"])
+            qb_info = qb_map.get(hit["info_hash"])
+            hit["in_qbit"] = qb_info is not None
+            hit["qbit_progress"] = float(qb_info.get("progress") or 0.0) if qb_info else None
             hash_save_path[hit["info_hash"]] = term_save_path
             upsert_torrent(conn, hit)
+        # 快照同步早于插入，本次新入库的行要在这里补写"已下载"标记
+        if qb_map is not None:
+            ts = now_iso()
+            conn.executemany(
+                "UPDATE torrents SET in_qbit=1, qbit_progress=?, qbit_checked_at=? WHERE info_hash=?",
+                [
+                    (hit["qbit_progress"], ts, hit["info_hash"])
+                    for hit in hit_list
+                    if hit["in_qbit"]
+                ],
+            )
         conn.commit()
 
         if run_mode == "auto":
@@ -787,6 +993,26 @@ def push_all_collected(conn: sqlite3.Connection, hash_set: Set[str], qbit_cfg: D
     LOG.info(f"批量推送完成：成功={success}，失败={fail}")
     verify_push_records(conn, attempted, "批量推送")
 
+def fetch_qbit_snapshot(qbit_cfg: Dict[str, Any]) -> Optional[Dict[str, Dict[str, Any]]]:
+    """运行开始时拉取 qBittorrent 实例的种子清单，用于"已下载"比对。
+
+    返回 None 表示本次拿不到权威快照（未启用 / 关闭检查 / 请求失败）：
+    此时保留数据库中已有的标记，不清零，避免网络抖动把历史标记一次抹掉。
+    """
+    if not qbit_cfg.get("enabled", False):
+        LOG.info("qbittorrent.enabled=false，跳过已下载标记比对")
+        return None
+    if not qbit_cfg.get("check_downloaded", True):
+        LOG.info("qbittorrent.check_downloaded=false，跳过已下载标记比对")
+        return None
+    try:
+        qb_map = QBitClient(qbit_cfg).fetch_snapshot()
+    except Exception as exc:
+        LOG.warning("拉取 qBittorrent 种子清单失败，本次不更新已下载标记：%s", exc)
+        return None
+    LOG.info("已从 qBittorrent 拉取 %d 个种子 hash，用于已下载标记比对", len(qb_map))
+    return qb_map
+
 # ---------------------------------------------------------------------------
 # CLI / GUI入口
 # ---------------------------------------------------------------------------
@@ -812,7 +1038,9 @@ def main():
         local_html = hp.read_text(encoding="utf-8")
         LOG.info(f"调试模式，读取本地html：{hp}")
 
-    auto_hash_set, conn, manual_groups, hash_save_path = run_core(cfg, base_dir, local_html)
+    qb_map = fetch_qbit_snapshot(cfg["qbittorrent"])
+
+    auto_hash_set, conn, manual_groups, hash_save_path = run_core(cfg, base_dir, local_html, qb_map)
 
     manual_selected: Set[str] = set()
     if args.gui:
@@ -833,6 +1061,16 @@ def main():
                 names = [x["title"] for x in g]
                 LOG.warning(f"CLI模式，跳过manual模式种子共{len(g)}条；开启--gui才可以人工选择。示例标题：{names[0][:60]}…")
 
+    # auto 命中的种子若实例内已下载完成，则不再重复提交（manual 人工勾选的一律尊重用户选择）
+    if qb_map and cfg["qbittorrent"].get("skip_if_downloaded", True):
+        already = {
+            h for h in auto_hash_set
+            if h in qb_map and float(qb_map[h].get("progress") or 0.0) >= QBIT_DONE_PROGRESS
+        }
+        if already:
+            auto_hash_set -= already
+            LOG.info("实例内已下载完成，跳过重复推送 %d 个 auto 种子", len(already))
+
     total_to_push: Set[str] = auto_hash_set.union(manual_selected)
     LOG.info(f"合并待推送集合：auto={len(auto_hash_set)}, manual-user-pick={len(manual_selected)} → 合计 {len(total_to_push)}")
 
@@ -843,6 +1081,15 @@ def main():
 
     stats = conn.execute("SELECT push_status, COUNT(*) n FROM torrents GROUP BY push_status").fetchall()
     LOG.info("数据库状态统计：%s", {r["push_status"]: r["n"] for r in stats})
+    row = conn.execute(
+        "SELECT COUNT(*) total, COALESCE(SUM(in_qbit),0) marked, "
+        "COALESCE(SUM(CASE WHEN in_qbit=1 AND qbit_progress>=? THEN 1 ELSE 0 END),0) done FROM torrents",
+        (QBIT_DONE_PROGRESS,),
+    ).fetchone()
+    LOG.info(
+        "已下载标记统计：库内 %d 条，其中 qBittorrent 实例中存在 %d 条（已完成 %d 条）",
+        row["total"], row["marked"], row["done"],
+    )
     conn.close()
     LOG.info("运行结束。")
 
